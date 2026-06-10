@@ -101,13 +101,28 @@ async fn term(State(state): State<Arc<Mutex<AppState>>>) -> Json<serde_json::Val
     let mut owned_linked = Vec::new();
     let term = IRSpine::from_body::<false>(Term { base: meta.clone(), es: meta.borrow().gamma.clone() }.whnf::<false, ()>(&mut owned_linked, &mut ()), true);
     let html = term.to_string();
-    let next = Meta::next(meta)
+    let next = Meta::next(meta.clone())
         .next
         .map(|m| m.meta.borrow() as *const Meta as usize);
+
+    // compute connected components of unassigned mvars
+    let mut unassigned = Vec::new();
+    collect_unassigned(meta.clone(), &mut unassigned);
+    let components = split(unassigned);
+
+    // build to connected with frontend
+    let mut comp_map = serde_json::Map::new();
+    for (ci, comp) in components.iter().enumerate() {
+        for m in comp {
+            let id = m.borrow() as *const Meta as usize;
+            comp_map.insert(id.to_string(), json!(ci));
+        }
+    }
 
     return Json(json!({
         "html": html,
         "next": next,
+        "components": comp_map,
         "undo": !state.undo.is_empty(),
         "redo": !state.redo.is_empty(),
         "autofill": state.autofill,
@@ -324,4 +339,69 @@ pub fn involved(mvar: W<Meta>) -> Vec<W<Meta>> {
         result.extend(constraint.involved())
     }
     return result;
+}
+
+
+/// collect all unassigned metavariables in a subtree
+fn collect_unassigned(meta: W<Meta>, out: &mut Vec<W<Meta>>) {
+    match &meta.borrow().assignment {
+        None => out.push(meta.clone()),
+        Some(assignment) => {
+            for arg in assignment.args.iter() {
+                collect_unassigned(arg.downgrade(), out);
+            }
+        }
+    }
+}
+
+
+/// get parent of a metavariable.
+fn get_parent(meta: &W<Meta>) -> Option<W<Meta>> {
+    meta.borrow().parent.clone()
+}
+
+pub fn split(mvars: Vec<W<Meta>>) -> Vec<Vec<W<Meta>>> {
+
+    // index each unassigned mvar by the pointer id, used for union find
+    let mut idx: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (i, m) in mvars.iter().enumerate() {
+        idx.insert(m.borrow() as *const Meta as usize, i);
+    }
+
+    let n = mvars.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+
+    fn find(parent: &mut Vec<usize>, x: usize) -> usize {
+        let mut r = x;
+        while parent[r] != r { r = parent[r]; }
+        let mut c = x;
+        while parent[c] != r { let nx = parent[c]; parent[c] = r; c = nx; }
+        r
+    }
+
+    // for each mvar, walk up its ancestors and union with everything from involved.
+    for (i, m) in mvars.iter().enumerate() {
+        let mut ancestor = m.clone();
+        loop {
+            for other in involved(ancestor.clone()) {
+                let oid = other.borrow() as *const Meta as usize; //also filter out the assigned mvars
+                if let Some(&j) = idx.get(&oid) {
+                    let ri = find(&mut parent, i);
+                    let rj = find(&mut parent, j);
+                    if ri != rj { parent[ri] = rj; }
+                }
+            }
+            match get_parent(&ancestor) {
+                Some(p) => ancestor = p,
+                None => break,
+            }
+        }
+    }
+
+    let mut buckets: std::collections::HashMap<usize, Vec<W<Meta>>> = std::collections::HashMap::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        buckets.entry(r).or_default().push(mvars[i].clone());
+    }
+    buckets.into_values().collect()
 }
